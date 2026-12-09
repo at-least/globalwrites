@@ -70,9 +70,29 @@ var (
 )
 ```
 
-It lets through every write of that variable, from any package. A comment with no reason is reported and allows
-nothing, as is one that stands on no single `var` declaration (a parenthesised group's doc comment, a `const`, a local
-variable). There is no other configuration: no settings, patterns or built-in exemptions by name or type.
+It lets through every write of that variable, from any package.
+
+A variable declared in another module (the standard library's, a dependency's) cannot carry that comment, so its
+write is allowed at the write instead: on the line of the write or of its statement, or alone on the line above.
+Its diagnostic says so. On a package-level `var` whose initializer writes another module's variable
+(`var args = &os.Args`), the comment allows that write, not the declared variable.
+
+```go
+//globalwrites:allow the documented way to hold off a fork while a descriptor is set up
+syscall.ForkLock.RLock()
+defer syscall.ForkLock.RUnlock() //globalwrites:allow as above
+```
+
+"Another module" is the module the driver (go vet, golangci-lint, the standalone command) gives the variable's
+package, when that differs from the analysed package's, so a module nested under this one's path is another; a
+package given no module (the standard library) is another unless its path is under this module's. With no module
+information for the analysed package (a GOPATH build), every package but the analysed one and its external test
+package counts as another.
+
+A comment with no reason is reported and allows nothing, as is one that stands on no single `var` declaration and at
+no write of another module's variable (a parenthesised group's doc comment, a `const`, a local variable), and one at
+a write of this module's variable, whose comment belongs on its declaration: one place per variable. There is no other
+configuration: no settings, patterns or built-in exemptions by name or type.
 
 ## Run it
 
@@ -133,7 +153,8 @@ linters:
 
 ## Development
 
-The gate is `./gate.sh`: `golangci-lint fmt --diff` prints nothing, `golangci-lint run ./...` gives no issue (both from
-`tools.mod`), `go test -count=1 ./...` passes, and the analyzer reports nothing on this module's own source.
+The gate is `./gate.sh`: `golangci-lint fmt --diff` prints nothing, `golangci-lint run ./...` gives no issue,
+`govulncheck ./...` finds no known vulnerability the code reaches (it needs the network; all three from `tools.mod`),
+`go test -count=1 ./...` passes, and the analyzer reports nothing on this module's own source.
 
 MIT License.

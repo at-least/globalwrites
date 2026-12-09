@@ -1,5 +1,6 @@
 #!/bin/sh
-# The gate: formatting, the linters, the tests, and the analyzer on its own source, each with no finding.
+# The gate: formatting, the linters, known vulnerabilities, the tests, and the analyzer on its own source, each with
+# no finding.
 set -eu
 cd "$(dirname "$0")"
 
@@ -10,6 +11,8 @@ if [ -n "$diff" ]; then
 	exit 1
 fi
 go tool -modfile=tools.mod golangci-lint run ./...
+# govulncheck refuses a known vulnerability in a function the code reaches; it needs the network
+go tool -modfile=tools.mod govulncheck ./...
 go test -count=1 ./...
 
 bin=$(mktemp -d)

@@ -2,11 +2,14 @@
 package globalwrites
 
 import (
+	"cmp"
 	"fmt"
 	"go/ast"
 	"go/token"
 	"go/types"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"golang.org/x/tools/go/analysis"
 )
@@ -22,27 +25,68 @@ assignment (=, op=, ++, --, range), an element or field of the variable,
 a write through the map, slice or pointer it holds, taking its address
 (&x, &x.f, &x[i], slicing an array variable, a pointer-receiver method
 called or taken as a value on it), and the builtins delete, clear and copy.
-A declaration may carry "//globalwrites:allow <reason>" to let its writes through.
+A declaration may carry "//globalwrites:allow <reason>" to let its writes through;
+a write to a variable of another module is allowed by the same comment at the write.
 Generated files are skipped.`,
 	URL:       "https://github.com/newlix/globalwrites",
 	Run:       run,
-	FactTypes: []analysis.Fact{(*allowed)(nil)},
+	FactTypes: []analysis.Fact{(*allowed)(nil), (*inModule)(nil)},
 }
 
+// inModule records the module a package belongs to, as its driver gave it, for the packages that import it: a
+// package's path alone does not tell a module nested under another from the other.
+type inModule struct{ Path string }
+
+func (*inModule) AFact() {}
+
+func (m *inModule) String() string { return "module " + m.Path }
+
 func run(pass *analysis.Pass) (any, error) {
-	var files []*ast.File
+	if module := modulePath(pass); module != "" && !testMain(pass.Pkg) {
+		pass.ExportPackageFact(&inModule{Path: module})
+	}
+	checkers := []*checker{}
 	for _, file := range pass.Files {
 		hand := !generated(pass.Fset, file)
-		exportAllows(pass, file, hand)
+		atWrite := exportAllows(pass, file, hand, newChecker(pass, nil, nil).writesForeign)
 		if hand {
-			files = append(files, file)
+			checkers = append(checkers, newChecker(pass, file, atWrite))
 		}
 	}
-	for _, file := range files {
-		c := checker{pass: pass, called: map[ast.Expr]bool{}, written: map[ast.Expr]bool{}}
-		ast.Inspect(file, c.visit)
+	for _, c := range checkers {
+		ast.Inspect(c.file, c.visit)
+		c.reportUnusedAllows()
 	}
 	return nil, nil
+}
+
+// testMain reports whether pkg is the main package go test generates for a test binary, which no package imports.
+func testMain(pkg *types.Package) bool {
+	return pkg.Name() == "main" && strings.HasSuffix(pkg.Path(), ".test")
+}
+
+func newChecker(pass *analysis.Pass, file *ast.File, atWrite map[int][]*ast.Comment) *checker {
+	return &checker{
+		pass: pass, file: file, atWrite: atWrite,
+		called: map[ast.Expr]bool{}, written: map[ast.Expr]bool{}, code: map[int]token.Pos{},
+		used: map[*ast.Comment]bool{}, misplaced: map[*ast.Comment]*types.Var{},
+	}
+}
+
+func modulePath(pass *analysis.Pass) string {
+	if pass.Module == nil {
+		return ""
+	}
+	return pass.Module.Path
+}
+
+// writesForeign reports whether an expression writes a variable of another module. It reports nothing: it tells a
+// declaration's allow comment, which may stand for a write in the declaration's initializer, from one for the declared
+// variable.
+func (c *checker) writesForeign(e ast.Expr) bool {
+	c.scanOnly = true
+	ast.Inspect(e, c.visit)
+	return c.foreignWritten
 }
 
 // generated reports whether a file's header marks it generated, unless it is a hand-written file cgo rewrote: that
@@ -53,8 +97,18 @@ func generated(fset *token.FileSet, file *ast.File) bool {
 
 type checker struct {
 	pass    *analysis.Pass
+	file    *ast.File
 	called  map[ast.Expr]bool // the function expression of each call seen
 	written map[ast.Expr]bool // the parts of each expression already reported as written
+	stack   []ast.Node        // the nodes enclosing the one visited
+	code    map[int]token.Pos // by line, the first position of code seen on it
+
+	atWrite   map[int][]*ast.Comment      // allow directives standing on no declaration, by line
+	used      map[*ast.Comment]bool       // ... that allowed a write
+	misplaced map[*ast.Comment]*types.Var // ... that stand at a write of a variable of this module
+
+	scanOnly       bool // report nothing: only note whether a variable of another module is written
+	foreignWritten bool
 }
 
 // op is a kind of write: its name alone, or its name, prep and the path's outermost step ("increment of a field").
@@ -94,6 +148,17 @@ func (o op) describe(p path) string {
 }
 
 func (c *checker) visit(n ast.Node) bool {
+	if n == nil {
+		c.stack = c.stack[:len(c.stack)-1]
+		return true
+	}
+	c.stack = append(c.stack, n)
+	switch n.(type) {
+	case *ast.Comment, *ast.CommentGroup: // a doc comment is no code before the comment below it
+	default:
+		c.seeCode(n.Pos())
+		c.seeCode(n.End() - 1)
+	}
 	switch n := n.(type) {
 	case *ast.AssignStmt:
 		if n.Tok == token.DEFINE {
@@ -337,17 +402,116 @@ func packageVar(obj types.Object) (*types.Var, bool) {
 	return v, true
 }
 
-func (c *checker) report(at ast.Expr, v *types.Var, o op, p path) {
+func (c *checker) report(at ast.Expr, v *types.Var, o op, reach path) {
+	foreign := c.foreign(v)
+	if c.scanOnly {
+		c.foreignWritten = c.foreignWritten || foreign
+		return
+	}
+	for _, d := range c.allowsAt(at.Pos()) {
+		if foreign {
+			c.used[d] = true
+			return
+		}
+		c.misplaced[d] = v
+	}
 	if c.pass.ImportObjectFact(v, new(allowed)) {
 		return
 	}
-	name := v.Name()
-	if v.Pkg() != c.pass.Pkg {
-		name = v.Pkg().Path() + "." + name
+	hint := ""
+	if foreign {
+		hint = "; it is declared outside this module: allow this write with " + directive +
+			" <reason> on the line of the write or of its statement, or alone on the line above"
 	}
-	declared := ""
+	c.pass.Reportf(at.Pos(), "write to package-level variable %s%s: %s%s", c.name(v), c.declaredAt(v), o.describe(reach), hint)
+}
+
+func (c *checker) name(v *types.Var) string {
+	if v.Pkg() == c.pass.Pkg {
+		return v.Name()
+	}
+	return v.Pkg().Path() + "." + v.Name()
+}
+
+// foreign reports whether v is declared in another module than the package analysed, so that its declaration cannot
+// carry an allow comment written by this module: the module its package recorded differs, or, where it recorded none
+// (the standard library), its path is neither this module's path nor under it. With no module information for the
+// package analysed (a GOPATH build), every package but the analysed one and its external test package counts as
+// foreign.
+func (c *checker) foreign(v *types.Var) bool {
+	path := v.Pkg().Path()
+	if path == strings.TrimSuffix(c.pass.Pkg.Path(), "_test") {
+		return false
+	}
+	module := modulePath(c.pass)
+	if module == "" {
+		return true
+	}
+	if declaring := new(inModule); c.pass.ImportPackageFact(v.Pkg(), declaring) {
+		return declaring.Path != module
+	}
+	return path != module && !strings.HasPrefix(path, module+"/")
+}
+
+// allowsAt returns the allow directives standing at a write: on the line of the write or of its statement, or alone on
+// the line above either.
+func (c *checker) allowsAt(pos token.Pos) []*ast.Comment {
+	lines := []int{c.pass.Fset.Position(pos).Line}
+	if stmt := c.statement(); stmt != nil {
+		if line := c.pass.Fset.Position(stmt.Pos()).Line; line != lines[0] {
+			lines = append(lines, line)
+		}
+	}
+	var found []*ast.Comment
+	for _, line := range lines {
+		found = append(found, c.atWrite[line]...)
+		for _, d := range c.atWrite[line-1] {
+			if first, ok := c.code[line-1]; !ok || first > d.Pos() {
+				found = append(found, d)
+			}
+		}
+	}
+	return found
+}
+
+// statement is the innermost statement, or package-level var spec, enclosing the node visited.
+func (c *checker) statement() ast.Node {
+	for _, n := range slices.Backward(c.stack) {
+		switch n.(type) {
+		case ast.Stmt, *ast.ValueSpec:
+			return n
+		}
+	}
+	return nil
+}
+
+func (c *checker) seeCode(pos token.Pos) {
+	line := c.pass.Fset.Position(pos).Line
+	if first, ok := c.code[line]; !ok || pos < first {
+		c.code[line] = pos
+	}
+}
+
+func (c *checker) reportUnusedAllows() {
+	var all []*ast.Comment
+	for _, ds := range c.atWrite {
+		all = append(all, ds...)
+	}
+	slices.SortFunc(all, func(a, b *ast.Comment) int { return cmp.Compare(a.Pos(), b.Pos()) })
+	for _, d := range all {
+		switch v := c.misplaced[d]; {
+		case c.used[d]:
+		case v != nil:
+			c.pass.Reportf(d.Pos(), "%s at a write allows only a variable declared outside this module; %s is this module's: put the comment on its declaration%s", directive, c.name(v), c.declaredAt(v))
+		default:
+			c.pass.Reportf(d.Pos(), "%s stands on no package-level var declaration and at no write of a variable declared outside this module", directive)
+		}
+	}
+}
+
+func (c *checker) declaredAt(v *types.Var) string {
 	if pos := c.pass.Fset.Position(v.Pos()); pos.IsValid() {
-		declared = fmt.Sprintf(" (declared at %s:%d)", filepath.Base(pos.Filename), pos.Line)
+		return fmt.Sprintf(" (declared at %s:%d)", filepath.Base(pos.Filename), pos.Line)
 	}
-	c.pass.Reportf(at.Pos(), "write to package-level variable %s%s: %s", name, declared, o.describe(p))
+	return ""
 }
